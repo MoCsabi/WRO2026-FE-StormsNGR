@@ -58,6 +58,7 @@ const char *password = "12345678";
 #define CMD_SET_UNREG 25 //set unregulated motor power
 #define CMD_SET_GYRO_P 26 //set straightkeeping p parameter
 #define CMD_SET_GYRO_D 27 //set straightkeeping d parameter
+#define CMD_SET_GYRO_I 40 //set straightkeeping i parameter
 #define CMD_SET_SPCTRL_P 28 //set speed control p parameter
 #define CMD_SET_SPCTRL_D 29 //set speed control d parameter
 #define CMD_SET_HANDBRAKE_P 30 //handbrake vmode p parameter
@@ -109,7 +110,7 @@ volatile int kI=0;
 volatile int kD=0;
 
 //PID constants for steering
-volatile int kPY=5;
+volatile int kPY=500;
 volatile int kIY=0;
 volatile int kDY=0;
 
@@ -247,7 +248,7 @@ void IRAM_ATTR onTick(){
     {
       int yError=absYaw-targetYaw;
       integralY+=yError;
-      volatile int percent=(kPY*yError+integralY*kIY+(yError-lastYError)*kDY)/10*-1;
+      volatile int percent=((kPY*yError+integralY*kIY+(yError-lastYError)*kDY)/10*(-1))/100;
       percent=max(-sGyroLimits,int(min(percent,sGyroLimits)));
       percent*=(speed<0)?-1:1;
       int duty=SERVO_CENT;
@@ -400,8 +401,8 @@ void IRAM_ATTR onTick(){
     }
     case V_HANDBRAKE:
     {
-      ledcWrite(PWM_BW_PIN, 4095);
-      ledcWrite(PWM_FW_PIN, 4095);
+      ledcWrite(PWM_BW_PIN, 0);
+      ledcWrite(PWM_FW_PIN, 0);
       // int PWM=0;
       // int error=posR-handbrakePos0;
       // handbrakeIntegral+=error;
@@ -676,6 +677,9 @@ void loop() {
         case CMD_SET_GYRO_D:
           kDY=readInt();
           break;
+        case CMD_SET_GYRO_I:
+          kIY=readInt();
+          break;
         case CMD_SET_SPCTRL_P:
           kP=readInt();
           break;
@@ -737,11 +741,11 @@ void loop() {
         case CMD_SET_SMODE:
         {
           int data=readInt();
-          Serial.println("smode");
           if(data==S_ARC) {
             isArcing=true;
-            Serial.println("sarc");
-            Serial.println(absYaw);
+          }
+          if(data==S_GYRO) {
+            integralY=0;
           }
           if(data==S_NONE || data==S_GYRO || data==S_ARC){
             sMode=data;

@@ -9,6 +9,8 @@ import multiprocessing as mp
 import random
 import threading
 from time import sleep, time
+
+import numpy as np
 from log import *
 from utilities import func_thread
 from sys import argv
@@ -109,6 +111,7 @@ class Object:
         '''Getter method of 'empty' property
         
         True if object was not found'''
+        if self.objStart[0]==-1: log.warn(f"EMPTY OBJ {self.center, self.objStart, self.objEnd}")
         return True if self.objStart[0]==-1 else False
     empty=property(isEmpty,None,None)
     '''True if object was not found'''
@@ -131,29 +134,28 @@ class Object:
         return Object(objStartRel,objEndRel, height=self.height, angle=self.angle, ground_level=self.ground_level)
 
 CAMERA_ANGLE_OFFSET=0 #how much (degrees) the camera is rotated to the left relative to the robot
-HORIZONTAL_FOV=58.1
-VERTICAL_FOV=41.49
-CAMERA_VERTICAL_TILT=9.5 #10.76
+HORIZONTAL_FOV_RIGHT=60.1 #58.1
+HORIZONTAL_FOV_LEFT=53.1
+VERTICAL_FOV=45.49
+CAMERA_VERTICAL_TILT=10 #10.76
 cameraPos=(0,-4,19.5)
 C_GREEN=1
 '''Constant for the color Green. Used for obstacle color detection and storing.'''
 C_RED=2
 '''Constant for the color Red. Used for obstacle color detection and storing.'''
 C_NONE=0
-RMG_BORDER=10 #red-green
-RMG_DIFF_BORDER=20
-VALID_COUNT_BORDER=800
+RMG_BORDER=50 #red-green
+WHITE_BORDER=40 #65
+FILTER_RATIO_BORDER=0.5
+FILTER_RATIO_SMALL_BORDER=0.2
+CAMERA_SENSOR_CENTER=310
 ANALYSE_NTH_PIXELS=4
 '''Analyse every this many pixel'''
 
 def mapPointToCam(point:tuple[int,int,int])-> tuple:
     log.debug("mapPointToCam %s %s %s"%point)
-    px=320+(degrees(atan((point[0])/(point[1]-cameraPos[1])))+CAMERA_ANGLE_OFFSET)*(640/HORIZONTAL_FOV)
-    # print(degrees(atan((point[2]-cameraPos[2])/(point[1]-cameraPos[1]))))
-    # print((point[2]-cameraPos[2]))
-    # print((point[1]-cameraPos[1]))
-    # print(degrees(atan((point[2]-cameraPos[2])/(point[1]-cameraPos[1]))))
-    # py=240-(degrees(atan((point[2]-cameraPos[2])/(point[1]-cameraPos[1])))+11.5)*(480/44)
+    x_diff_angle=(degrees(atan((point[0])/(point[1]-cameraPos[1])))+CAMERA_ANGLE_OFFSET)
+    px=CAMERA_SENSOR_CENTER+x_diff_angle*(640/(HORIZONTAL_FOV_LEFT if x_diff_angle<0 else HORIZONTAL_FOV_RIGHT))
     py=240-(degrees(atan((point[2]-cameraPos[2])/(point[1]-cameraPos[1])))+CAMERA_VERTICAL_TILT)*(480/VERTICAL_FOV)
     if px<0: px=0
     if px>=640: px=639
@@ -167,7 +169,7 @@ class CamInstruction:
     not_modified_sign:bool
     modified_sign:bool
     
-camQueue = mp.Queue(10)
+main_pipe,cam_pipe = mp.Pipe()
 def encompassObj(obj:Object)->tuple[int,int,int,int]:
     z0=obj.ground_level
     z1=obj.height+obj.ground_level
@@ -199,7 +201,9 @@ def findEncompassingRect(points:list[tuple[int,int]])->tuple[int,int,int,int]:
         if p[1]>bot: bot=p[1]
     return (left,right,top,bot)
 cam_found_modified_sign:bool=False
+photo_id=0
 def camLog(ptr, points:tuple[int,int,int,int], rmg):
+    global photo_id
     data = {
         "name": f"snapshot{ptr}.png",
         "points": ((points[0],points[2]),(points[1],points[3])),
@@ -207,6 +211,7 @@ def camLog(ptr, points:tuple[int,int,int,int], rmg):
         "id": ptr,
         "time": time()
     }
+    photo_id+=1
 
     jdata = json.dumps(data)
 
@@ -223,12 +228,49 @@ def camCropAvg(rect,img):
     imgCut = img[rect[2]:rect[3],rect[0]:rect[1]]
     #filter out whiteand black
     return cv2.mean(imgCut)
-def respond(queue,color,found_modified,log_data):
-    queue.put((color,found_modified,log_data))
-def camProcess(queue) -> None:
+def respond(pipe,color,found_modified,log_data):
+    pipe.send((color,found_modified,log_data))
+WHITE_MASK=40 #65
+GREEN_MASK=25
+RED_MASK=70
+def filterBW(rect,img,col)->float:
+    global wcrop_id
+    imgCut = img[rect[2]:rect[3],rect[0]:rect[1]]
+    # imgCut=img
+    white_mask=cv2.bitwise_not(cv2.inRange(imgCut,(WHITE_MASK,0,0),(255,255,255)))
+    green_mask=cv2.bitwise_not(cv2.inRange(imgCut,(0,0,0),(255,GREEN_MASK,255)))
+    red_mask=cv2.bitwise_not(cv2.inRange(imgCut,(0,0,0),(255,255,RED_MASK)))
+    combined_mask=(cv2.bitwise_and((green_mask if col==C_GREEN else red_mask),white_mask))
+    cv2.imwrite(f"whitemaskwcrop_{wcrop_id}.png",cv2.bitwise_and(imgCut,imgCut,mask=combined_mask))
+    wcrop_id+=1
+    return float(cv2.countNonZero(combined_mask))/((rect[1]-rect[0])*(rect[3]-rect[2]))
+W_CROP_BORDER=5
+def crop(rect,img): return img[rect[2]:rect[3],rect[0]:rect[1]]
+
+def wFilter(rect,img):
+    imgCut=crop(rect,img)
+    white_mask=wMask(imgCut)
+    return float(cv2.countNonZero(white_mask))/((rect[1]-rect[0])*(rect[3]-rect[2]))
+wcrop_id=0
+def wMask(imgCut):
+    global wcrop_id
+    white_mask=cv2.bitwise_not(cv2.inRange(imgCut,(WHITE_MASK,0,0),(255,255,255)))
+    cv2.imwrite(f"whitemaskwcrop_{wcrop_id}.png",cv2.bitwise_and(imgCut,imgCut,mask=white_mask))
+    wcrop_id+=1
+    return white_mask
+def filterWCrop(rect,img):
+    global wcrop_id
+    ext_rect=(
+        max(0,rect[0]-W_CROP_BORDER),
+        min(639,rect[1]+W_CROP_BORDER),
+        rect[2],
+        rect[3]
+    )
+    imgCut = img[ext_rect[2]:ext_rect[3],ext_rect[0]:ext_rect[1]]
+    return cv2.mean(imgCut,mask=wMask(imgCut))
+def camProcess(pipe) -> None:
     global cam_found_modified_sign
     cam = Picamera2()
-
     mode = cam.sensor_modes[1]
     log.debug(cam.sensor_modes)
     config = cam.create_preview_configuration(sensor={'output_size': mode['size'], 'bit_depth':
@@ -238,9 +280,20 @@ def camProcess(queue) -> None:
     open(directory / "logs/img.stormslog","w").close()
 
     cam.start()
+    cam.set_controls({
+        "AeEnable": False,
+        "ExposureTime": 8000,   # microseconds
+        "AnalogueGain": 3.0,
+        "AwbEnable":False,
+        "ColourGains":(2,2)
+    })
+    # cam.set_controls({
+    #     "AeEnable": True,
+    #     "AwbEnable": True
+    # })
     ptr=0
     while True:
-        instr:CamInstruction = queue.get()
+        instr:CamInstruction = pipe.recv()
         if instr.instruction == "close":
             cam.close()
             break
@@ -250,21 +303,23 @@ def camProcess(queue) -> None:
         if instr.instruction=="small": #undetected, can only be small or nothing
             obj=instr.object
             rect=encompassObj(obj)
-            color=camCropAvg(rect,img)
-            if (color[0]>170 or instr.not_modified_sign) and not instr.modified_sign:
-                respond(queue,C_NONE,False,color[0])
-                camLog(ptr,rect,color[0])
+            filtered_ratio_s=wFilter(rect,img)
+            # color=camCropAvg(rect,img)
+            if (filtered_ratio_s<FILTER_RATIO_SMALL_BORDER or instr.not_modified_sign) and not instr.modified_sign:
+                respond(pipe,C_NONE,False,("small not found", f"filter ratio {filtered_ratio_s}"))
+                camLog(ptr,rect,filtered_ratio_s)
             else:
+                color=filterWCrop(rect,img)
                 rmg=color[2]-color[1] #BGR
-                respond(queue,C_GREEN if rmg>RMG_BORDER else C_RED,True,rmg) #flipped
-                camLog(ptr,rect,color[0])
+                respond(pipe,C_GREEN if rmg>RMG_BORDER else C_RED,True,("looking for small only",color,"small found",f"override ? {instr.modified_sign}, filter ratio {filtered_ratio_s}")) #flipped
+                camLog(ptr,rect,filtered_ratio_s)
         else: #small big or normal
             if instr.not_modified_sign:
                 obj=instr.object
                 rect=encompassObj(obj)
-                color=camCropAvg(rect,img)
+                color=filterWCrop(rect,img)
                 rmg=color[2]-color[1] #BGR
-                respond(queue,C_RED if rmg>RMG_BORDER else C_GREEN,False,rmg)
+                respond(pipe,C_RED if rmg>RMG_BORDER else C_GREEN,False,("for sure normal found",rmg,rect,obj))
                 camLog(ptr,rect,rmg)
             else: #still looking #SR
                 obj_s=dataclasses.replace(instr.object, height=5)
@@ -272,53 +327,66 @@ def camProcess(queue) -> None:
                 obj_l=dataclasses.replace(instr.object, height=15)
                 
                 rect_s=encompassObj(obj_s)
-                color_s=camCropAvg(rect_s,img)
+                color_s=filterWCrop(rect_s,img)
                 rmg_s=color_s[2]-color_s[1]
                 c_small=C_RED if rmg_s>RMG_BORDER else C_GREEN
                 
                 rect_n=encompassObj(obj_n)
                 rect_n=(rect_n[0],rect_n[1],rect_n[2],rect_s[2])
-                color_n=camCropAvg(rect_n,img)
-                rmg_n=color_n[2]-color_n[1]
-                if abs(rmg_n-rmg_s)>RMG_DIFF_BORDER or instr.modified_sign:
+                #filtered_ratio=0.6
+                filtered_ratio=filterBW(rect_n,img,c_small)
+                # color_n=camCropAvg(rect_n,img)
+                # rmg_n=color_n[2]-color_n[1]
+                if filtered_ratio<FILTER_RATIO_BORDER or instr.modified_sign: #IF NOT CONTINUING COLOR
                     #small found!
-                    respond(queue,3-c_small,True,rmg_n-rmg_s) #flipped color
-                    camLog(ptr,rect_s,rmg_s)
+                    camLog(ptr,rect_n,filtered_ratio)
+                    respond(pipe,3-c_small,True,("small found",rmg_s,filtered_ratio,f"override? {instr.modified_sign}")) #flipped color
                     continue
                 #is at least normal size
                 rect_l=encompassObj(obj_l)
                 rect_l=(rect_l[0],rect_l[1],rect_l[2],rect_n[2])
-                color_l=camCropAvg(rect_n,img)
-                rmg_l=color_l[2]-color_l[1]
-                if abs(rmg_l-rmg_s)>RMG_DIFF_BORDER:
+                # color_l=camCropAvg(rect_l,img)
+                # rmg_l=color_l[2]-color_l[1]
+                #filtered_ratio=0.6
+                filtered_ratio=filterBW(rect_l,img,c_small)
+                if filtered_ratio<FILTER_RATIO_BORDER or instr.not_modified_sign: #IF NOT CONTINUING COLOR
                     #normal found
-                    respond(queue,c_small,False,rmg_l-rmg_s)
-                    camLog(ptr,rect_n,rmg_s)
+                    camLog(ptr,rect_l,filtered_ratio)
+                    respond(pipe,c_small,False,("normal found",rmg_s,filtered_ratio,f"override? {instr.modified_sign}"))
                 else:
                     #LARGE found
+                    camLog(ptr,rect_l,filtered_ratio)
                     cam_found_modified_sign=True
-                    respond(queue, 3-c_small, True, rmg_l-rmg_s) #flipped color
-                    camLog(ptr,rect_l,rmg_s)
+                    respond(pipe, 3-c_small, True, ("large found",rmg_s,filtered_ratio,f"override? {instr.modified_sign}")) #flipped color
 
-camP = mp.Process(target=camProcess, args=(camQueue,))
+camP = mp.Process(target=camProcess, args=(cam_pipe,))
 os.environ["LIBCAMERA_LOG_LEVELS"] = "*:3"
 camP.start()
 def closeCam():
-    camQueue.put(CamInstruction("close",None))
+    main_pipe.send(CamInstruction("close",None,None,None))
     camP.join()
 def detectObjectColor(obj:Object, small_only:bool=False, override:bool=None)->int:
     global found_modified_sign, detected_first_sign
     '''Checks the color of the object using the RaspberryPi camera by communicating with the other core
     small_only: true if lidar didnt detect anything, can be small or nothing
     '''
+    log.debug("entering detect object color...")
     if obj.empty: return C_RED
+    if small_only and found_modified_sign:
+        log.warn("illegal state!")
+        return C_NONE
     t0=time.time()
-    instr =CamInstruction("small" if small_only else "normal", obj, not_modified_sign=((override is False) or found_modified_sign or not detected_first_sign), modified_sign=(override is True))
-    camQueue.put(instr)
-    color,found_modified,log_data=camQueue.get()
+    log.debug("detecting object color...")
+    instr =CamInstruction("small" if small_only else "normal", obj.toRelAngle(), not_modified_sign=((override is False) or found_modified_sign or not detected_first_sign), modified_sign=(override is True))
+    main_pipe.send(instr)
+    
+    rec=main_pipe.recv()
+    log.debug(f"received: {rec}")
+    color,found_modified,log_data=rec
     if not found_modified_sign and found_modified:
         log.debug("FOUND MODIFIED SIGN")
         found_modified_sign=True
+        beep_twice_parallel()
     detected_first_sign=True
     #log.debug("topleft %s br %s imgtl %s imgbr %s"%(topLeft,botRight,imgTopLeft,imgBotRight))
     log.debug(f"cam process returned color {color} (1:GREEN, 2:RED, 0:NONE) data {log_data} found? {found_modified}")
@@ -556,13 +624,15 @@ def findNearestObject(botLeft:tuple,topRight:tuple):
 def findNearestObjectAbs(botLeft:tuple,topRight:tuple, back:bool=True, outer:bool=True, overrideAbsX=None, overrideAbsY=None):
     '''Finds the nearest object inside defined rectangle (bottom left and top right) relative to the bottom left corner of the section
     '''
-    log.debug(f"fnoA: overrideX: {overrideAbsX}, overrideX: {overrideAbsY}")
+    log.debug(f"fnoA: overrideX: {overrideAbsX}, overrideY: {overrideAbsY}")
     absX=getAbsX(outer) if overrideAbsX==None else overrideAbsX
     absY=getAbsY(back) if overrideAbsY==None else overrideAbsY
+    log.debug(f"absY {absY}")
     obj= findNearestObject( (botLeft[0]-absX, botLeft[1]-absY), (topRight[0]-absX, topRight[1]-absY))
     obj.relToAbsX=absX
     obj.relToAbsY=absY
     log.debug(f"found abs {obj.toAbsolute().center}")
+    
     return obj
 # LIDAR_TOF_DIST=21
 # '''Distance between ultrasonic sensor and lidar'''
@@ -584,19 +654,14 @@ def findNearestObjectAbs(botLeft:tuple,topRight:tuple, back:bool=True, outer:boo
 def readLidarBehind()->float:
     '''Returns last stored lidar sensor reading at 180° degrees'''
     global lidarDOI
-    lidarDOI.append(182)
-    return DISTANCE_MAP[92]
-    for i in range(10):
-        posI=DISTANCE_MAP[90-LIDAR_ANGLE_OFFSET+i]
-        negI=DISTANCE_MAP[90-LIDAR_ANGLE_OFFSET-i]
-        if posI!=0 and posI>12:
-            lidarDOI.append(180+LIDAR_ANGLE_OFFSET-i)
-            return posI
-        if negI!=0 and negI>12:
-            lidarDOI.append(180+LIDAR_ANGLE_OFFSET-i)
-            return negI
-
-    return DISTANCE_MAP[90] #behind the robot
+    mx=-1
+    mxi=-1
+    for i in range(85,96):
+        if DISTANCE_MAP[i]>mx:
+            mx=DISTANCE_MAP[i]
+            mxi=i
+    lidarDOI.append(mxi+90)
+    return mx
 
 def waitLidarBehind(cm,decreasing=True):
     '''Wait until lidar sensor detects distance smaller (or larger) than cm behind the robot'''
@@ -1197,14 +1262,18 @@ def switchLane(newLane:int, forceWallDir:int=None, turnCorrection:int=0, already
         log.info("switchlane done (at: %s from opposite wall)"%(readAbsLidar(0)))
 def _get_leftwalldist(dir):
     return (readAbsLidar(-90) if dir==DIRECTION_LEFT else 100-readAbsLidar(90))
-def correctWallDist(finish_by=130, slow_down_cm=0):
+
+def correctWallDist(finish_by=130, slow_down_cm=0, override_dir=None):
     wallDirection=direction*copysign(1,lane)
+    if override_dir is not None:
+        wallDirection=override_dir
     
     log.debug(f"corrWallDist walldir: {wallDirection}, finish by: {finish_by}")
     log.debug(f"avaialble dist: {readAbsLidar(0)-finish_by}")
     d0=_get_leftwalldist(wallDirection)
-    if abs(d0-targetLeftWallDist)<4:
+    if abs(d0-targetLeftWallDist)<2.5:
         log.debug(f"Already fine, not correcting {d0} {targetLeftWallDist}")
+        go(0)
         return
     else:
         angle=10
@@ -1291,8 +1360,7 @@ def turnCorner(target, turnCorrection=0, detection_careful=False, cheat_arc=Fals
             waitLuna(target_turn_dist)
             arc(80*direction)
             stop()
-            go(90*direction, backwards=True)
-            waitForHeading(90*direction)
+            arc(90*direction,backwards=True)
         else: #inner, inner_obs
             if absLane==INNER_LANE:
                 waitLuna(95,alarm=False)
@@ -1309,6 +1377,7 @@ def turnCorner(target, turnCorrection=0, detection_careful=False, cheat_arc=Fals
             arc(90*direction, backwards=True,steep=True)
         waitLidarBehind(38)
         stop()
+        sleep(0.1)
     else:
         if profile==TURNCORNER_PROFILE_FAST:
             turn_targetspeed=fastTurnSpeed
@@ -1441,7 +1510,7 @@ DISPLAY_LUNA=8
 
 SERVO_MAX=9750 #right
 SERVO_MIN=4250 #left 229
-SERVO_CENT=6500 #290 302 300(ferde jobbra) 6518
+SERVO_CENT=6600 #6600
 SERVO_CORRECTED_MAX=SERVO_MAX-(50) #right
 SERVO_CORRECTED_MIN=SERVO_MIN+(50) #left
 
@@ -1515,9 +1584,9 @@ def initLoop(open=False):
     setHandbrakeP(00) #200
 
     if open:
-        setGyroPD(2,10)
+        setGyroPID(2,0.02,10)
     else:
-        setGyroPD(2,10)
+        setGyroPID(2,0.02,10)
     setSpeedcontrolPID(4,0.05,4)
     setSGyroLimits(SGYRO_NORMAL)
     log.info("SET")
@@ -1795,7 +1864,8 @@ def parkingManouver(firstSignColor):
                 setTempo(defaultSpeed)
                 stop()
                 go(0, backwards=True)
-                waitLidarBehind(80,decreasing=True)
+                waitLidarBehind(90,decreasing=True)
+                stop()
                 go(0)
             waitLidarBehind(90,decreasing=False)
         else:
@@ -1803,7 +1873,8 @@ def parkingManouver(firstSignColor):
     setTempo(slowSpeed)
     go(0)
 
-    if direction==DIRECTION_RIGHT: waitLuna(182)
+    if direction==DIRECTION_RIGHT:
+        waitLuna(182) #BAD
     else: waitLuna(134)
     
     arc(90*direction)
@@ -1845,13 +1916,13 @@ def parkingManouver(firstSignColor):
     stop()
     if abs(getHeading())>3:
         log.warn("Not straight! correcting")
-        setGyroPD(5,10)
+        setGyroPID(5,0.02,10)
         go(0,backwards=True)
         waitLuna(18,decreasing=False)
         stop()
     log.debug("park done")
 
-def findFirstObsInNextSection(has_parking=False):
+def findFirstObsInNextSection(has_parking=False, scan_last_row=True):
     waitLuna(125,alarm=False)
     setTempo(defaultTurnSpeed)
     waitAbsLidar(0,100)
@@ -1860,16 +1931,16 @@ def findFirstObsInNextSection(has_parking=False):
     signRow=-1
     top_right_y=265 if has_parking else 280
     if direction==DIRECTION_RIGHT:
-        signObj=findNearestObjectAbs((80, 220), (175, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
-        if signObj.empty: signObj=findNearestObjectAbs((175, 220), (220, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
+        signObj=findNearestObjectAbs((80, 225), (175, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
+        if signObj.empty and scan_last_row: signObj=findNearestObjectAbs((175, 225), (220, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
         if signObj.empty: return 0,-1#SR?
         sx, sy=signObj.toAbsolute().center
         log.debug(f"first obstacle sx: {sx} sy: {sy}")
         signColumn=-1 if sy>250 else 1
         signRow=0 if sx<125 else (1 if sx<175 else 2)
     else:
-        signObj=findNearestObjectAbs((-75, 220), (20, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
-        if signObj.empty: signObj=findNearestObjectAbs((-120, 220), (-75, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
+        signObj=findNearestObjectAbs((-75, 225), (20, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
+        if signObj.empty and scan_last_row: signObj=findNearestObjectAbs((-120, 225), (-75, top_right_y), back=False, overrideAbsX=targetLeftWallDist)
         if signObj.empty: return 0,-1#SR?
         sx, sy=signObj.toAbsolute().center
         signColumn=-1 if sy<250 else 1
@@ -1879,19 +1950,24 @@ def findFirstObsInNextSection(has_parking=False):
 
 found_modified_sign=False
 detected_first_sign=False
-def detectMockSigns(row:int, override:bool=False)->tuple[int,int,Object]:
-    leftObj=mockObject((40,100+row*50),5)
-    rightObj=mockObject((60,100),5)
+def mockObjectAt(col,row,height=10):
+    return mockObject((50+col*10,100+row*50),height)
+def detectMockSigns(row:int, override:bool=False, outer=True)->tuple[int,int,Object]:
+    right_c=C_NONE
+    left_c=C_NONE
+    leftObj=mockObjectAt(-1,row,5)
+    rightObj=mockObjectAt(1,row,5)
     left_c=detectObjectColor(leftObj,small_only=True)
-    right_c=detectObjectColor(rightObj,small_only=True)
-    signColor=-1
+    signColor=C_NONE
     signColumn=0
     signObj=None
     if left_c!=C_NONE:
         signObj=leftObj
         signColor=left_c
         signColumn=-1
-    elif right_c!=C_NONE:
+    else:
+        right_c=detectObjectColor(rightObj,small_only=True)
+    if right_c!=C_NONE:
         signObj=rightObj
         signColor=right_c
         signColumn=1
@@ -1937,6 +2013,7 @@ def obstacleChallengeRun(skip_initloop=False):
             signColor=detectObjectColor(signObject)
             trafficSignMatrix[0][2]=-signColor #always on the left
         if signObject.empty or signColor==C_RED:
+            setTempo(slowSpeed)
             arc(0,steep=True, percent=60)
             setTempo(defaultSpeed)
             lane=LANE_RIGHT_OBS
@@ -1987,17 +2064,26 @@ def obstacleChallengeRun(skip_initloop=False):
         
         signColumn, signRow=findFirstObsInNextSection()
         if signRow==0:
-            turnCorner(target=TURNTARGET_INNER_OBS if (signColumn*direction==1) else TURNTARGET_OUTER_OBS, detection_careful=True)
-            signObj=findNearestObjectAbs((20,80),(80,120))
-            sx,sy=signObj.toAbsolute().center
-            signColor=detectObjectColor(signObj)
-            signColumn=-1 if sx<50 else 1
+            turn_target=TURNTARGET_INNER_OBS if (signColumn*direction==1) else TURNTARGET_OUTER_OBS
+            if(not found_modified_sign): turn_target=4-turn_target #flip it
+            turnCorner(target=turn_target, detection_careful=True)
+            signColor,signColumn,signRow=findNearestOrMock((20,80),(80,120),signColumn,signRow)
             trafficSignMatrix[section%4][signRow]=signColumn*signColor #store
             # setTempo(defaultSpeed)
-            switchLane(calcLaneFromObs(signColumn, signColor), forceWallDir=FORCE_OUTSIDE_WALL)
+            if lane==calcLaneFromObs(signColumn,signColor):
+                correctWallDist(200,override_dir=-direction) #always outer, correct because detection turncorner is not precise
+            else:
+                switchLane(calcLaneFromObs(signColumn, signColor), forceWallDir=FORCE_OUTSIDE_WALL)
+            
             waitLidarBehind(100,decreasing=False)
-            signObj = findNearestObjectAbs((20,180),(80,220),back=True, overrideAbsX=targetLeftWallDist) #first check detection
             mock_detected=False
+            if not found_modified_sign:
+                stop()
+            # signColor,signColumn,signRow=findNearestOrMock((20,180),(80,220),signColumn,signRow)
+            signObj = findNearestObjectAbs((20,180),(80,220),back=True, overrideAbsX=targetLeftWallDist) #first check detection
+            sx, sy = signObj.toAbsolute().center
+            signColumn = -1 if sx < 50 else 1
+            signRow = 2
             if signObj.empty and not found_modified_sign:
                 color,column=detectMockSigns(2)
                 if color!=C_NONE:
@@ -2006,12 +2092,9 @@ def obstacleChallengeRun(skip_initloop=False):
                     mock_detected=True
             if not signObj.empty or mock_detected: #there is an obstacle in row 3 (or detected a small one)
                 if not mock_detected:
+                    signObj=mockObjectAt(signColumn,signRow)
                     signColor=detectObjectColor(signObj)
-                    sx, sy = signObj.toAbsolute().center
-                    signColumn = -1 if sx < 50 else 1
-                signRow = 2
-                
-                
+
                 log.debug(f"found obstacle: row {signRow}, column {signColumn} mocked? {mock_detected}")
                 trafficSignMatrix[section%4][signRow] = signColor * signColumn
                 targetLane=calcLaneFromObs(signColumn, signColor)
@@ -2034,65 +2117,79 @@ def obstacleChallengeRun(skip_initloop=False):
             # if signRow==1: waitLidarBehind(105,decreasing=False) #TODO fine-tune
             if signRow==1: waitEnsureDistBehind(100,15,10)
             else: waitLidarBehind(125,decreasing=False)
-            signObj=findNearestObjectAbs((20,130), (80, 225))
-            sx,sy=signObj.toAbsolute().center
-            signColumn=-1 if sx<50 else 1
-            signColor=detectObjectColor(signObj)
+            signColor,signColumn,signRow=findNearestOrMock((20,130), (80, 225),signColumn,signRow)
             trafficSignMatrix[section%4][signRow]=signColumn*signColor #store
             newLane=calcLaneFromObs(signColumn, signColor)
             setTempo(defaultSpeed)
             switchLane(newLane,start_slow=turn_careful)
         elif signRow==2 and detected_first_sign and not found_modified_sign: #possible undetected first obs, not first, not detected
             turn_careful= lane==LANE_RIGHT*direction and signRow==1
-            turnCorner(target=TURNTARGET_INNER_OBS if (signColumn*direction==1) else TURNTARGET_OUTER_OBS,detection_careful=True)
+            turnCorner(target=TURNTARGET_INNER_OBS,detection_careful=True)
             color,column=detectMockSigns(0)
             if color!=C_NONE:
-                signColor=color
-                signColumn=column
                 #avoid if found
-                switchLane(calcLaneFromObs(signColumn,signColor),FORCE_OUTSIDE_WALL,blind_cm=10)
+                if lane==calcLaneFromObs(column,color):
+                    correctWallDist(200,override_dir=-direction) #always outer, correct because detection turncorner is not precise
+                else:
+                    switchLane(calcLaneFromObs(column,color),FORCE_OUTSIDE_WALL,blind_cm=10)
             #exact behaviour as if third sign was detected without surp rule
-            waitLidarBehind(125,decreasing=False)
-            signObj=findNearestObjectAbs((20,130), (80, 225))
-            sx,sy=signObj.toAbsolute().center
-            signColumn=-1 if sx<50 else 1
-            signColor=detectObjectColor(signObj)
+            go(0)
+            waitLidarBehind(100,decreasing=False)
+            if not found_modified_sign:
+                stop()
+            signColor,signColumn,signRow=findNearestOrMock((20,170), (80, 225),signColumn,signRow)
             trafficSignMatrix[section%4][signRow]=signColumn*signColor #store
-            newLane=calcLaneFromObs(signColumn, signColor)
+            targetLane=calcLaneFromObs(signColumn, signColor)
             setTempo(defaultSpeed)
-            switchLane(newLane,start_slow=turn_careful)
+            if copysign(1,lane)==copysign(1,targetLane) and abs(lane)>=abs(targetLane): #if already in correct lane dont move closer to the middle
+                setTempo(defaultSpeed)
+                go(0)
+                waitLidarBehind(130)
+                correctWallDist()
+            else:
+                switchLane(targetLane, blind_cm=15)
         elif signRow==-1: #SURP #check everything...
             turnCorner(TURNTARGET_INNER_OBS,detection_careful=True)
             signColor,signColumn=detectMockSigns(0)
             signRow=0
-            if color==C_NONE:
+            if signColor==C_NONE:
+                go(0)
+                waitLidarBehind(90,decreasing=False)
+                stop()
                 signColor,signColumn=detectMockSigns(1)
                 signRow=1
-            if color==C_NONE:
+            if signColor==C_NONE:
+                go(0)
                 waitLidarBehind(125,decreasing=False)
+                stop()
                 signColor,signColumn=detectMockSigns(2)
                 signRow=2
             trafficSignMatrix[section%4][signRow]=signColumn*signColor
-            switchLane(calcLaneFromObs(column,color),(FORCE_OUTSIDE_WALL if signRow<2 else None),blind_cm=10)
+            if lane==calcLaneFromObs(signColumn,signColor):
+                correctWallDist(130, override_dir=-direction) #correct inprecise detection turncorner
+            else:
+                switchLane(calcLaneFromObs(signColumn,signColor),(FORCE_OUTSIDE_WALL if signRow<2 else None),blind_cm=10)
             
             
     ##EARLY DETECT
-        
+    
     go(0)
     section+=1
     log.section = section
     
-    signColumn, signRow=findFirstObsInNextSection(has_parking=True)
+    signColumn, signRow=findFirstObsInNextSection(has_parking=True, scan_last_row=False)
     log.debug(f"early detect first ob: {signColumn,signRow}")
     if signRow==0: #obstacle in first lane
-        turnCorner(target=TURNTARGET_INNER_OBS if (signColumn*direction==1) else TURNTARGET_OUTER_OBS, detection_careful=True)
+        turn_target=TURNTARGET_INNER_OBS if (signColumn*direction==1) else TURNTARGET_OUTER_OBS
+        if not found_modified_sign: turn_target=4-turn_target #flip it
+        turnCorner(target=turn_target, detection_careful=True)
         setTempo(defaultSpeed)
-        signObj=findNearestObjectAbs((30,80),(70,120))
-        sx,sy=signObj.toAbsolute().center
-        signColumn=-1 if sx<50 else 1
-        signColor=detectObjectColor(signObj, override=(True if not found_modified_sign else None))
+        signColor,signColumn,signRow=findNearestOrMock((30,80),(70,120),signColumn,signRow,override=(True if not found_modified_sign else None))
         trafficSignMatrix[section%4][signRow]=signColumn*signColor #store
-        switchLane(turnTargetToLane(getFirstTurnTarget(section)), forceWallDir=FORCE_OUTSIDE_WALL)
+        if lane==calcLaneFromObs(signColumn,signColor):
+            correctWallDist(200,override_dir=-direction) #always outer, correct because detection turncorner is not precise
+        else:
+            switchLane(turnTargetToLane(getFirstTurnTarget(section)), forceWallDir=FORCE_OUTSIDE_WALL)
         log.debug(f"early detect ischangelane: {isChangelane(section)}")
         if isChangelane(section%4): #first and last traffic sign of section are of different colors
             waitLidarBehind(106,decreasing=False)
@@ -2106,25 +2203,23 @@ def obstacleChallengeRun(skip_initloop=False):
         turnCorner(target=TURNTARGET_INNER_OBS if (signColumn*direction==1) else TURNTARGET_OUTER_OBS, detection_careful=False, profile=TURNCORNER_PROFILE_CAREFUL if turn_careful else TURNCORNER_PROFILE_DETECTION) #optimized turncorner
         #take picture from here
         waitLidarBehind(110,decreasing=False)
-        signObj=findNearestObjectAbs((30,130), (70, 225))
-        sx,sy=signObj.toAbsolute().center
-        signColumn=-1 if sx<50 else 1
-        signColor=detectObjectColor(signObj, override=(True if not found_modified_sign else None)) #is the last possible modified sign
+        signColor,signColumn,signRow=findNearestOrMock((30,130), (70, 225),signColumn,signRow, override=(True if not found_modified_sign else None))
         trafficSignMatrix[section%4][signRow]=signColumn*signColor #store
         setTempo(defaultSpeed)
         switchLane(calcLaneFromObs(signColumn, signColor), forceWallDir=FORCE_INSIDE_WALL, blind_cm=15)
-    elif getFirstTurnTarget(section)==TURNTARGET_INNER:
-        turn_careful= lane==LANE_RIGHT*direction and signRow==1
-        turnCorner(target=TURNTARGET_INNER_OBS, detection_careful=False, profile=TURNCORNER_PROFILE_CAREFUL if turn_careful else TURNCORNER_PROFILE_DETECTION) #optimized turncorner
-        waitLidarBehind(110,decreasing=False)
-        switchLane(LANE_RIGHT*direction,forceWallDir=FORCE_INSIDE_WALL,blind_cm=15) #switch to inner
-    elif not found_modified_sign and (trafficSignMatrix[section%4][2]!=0 or signRow==-1):
+    elif not found_modified_sign and (trafficSignMatrix[section%4][2]!=0 or signRow==-1): #didnt find anything or there isnt a middle one (there is a last one)
         #the modified sign IS here!
         turnCorner(TURNTARGET_INNER_OBS,detection_careful=True)
         signColor,signColumn=detectMockSigns(0)
         if signColor==C_NONE:
+            go(0)
+            waitLidarBehind(90,decreasing=False)
+            stop()
             signColor,signColumn=detectMockSigns(1, override=True) #there is a chance we already detected this, but then we already messed up^
-        switchLane(calcLaneFromObs(signColumn,signColor),FORCE_OUTSIDE_WALL)
+        if lane==calcLaneFromObs(signColumn,signColor):
+            correctWallDist(130,override_dir=-direction) #outer, correct inprecise turncorner
+        else:
+            switchLane(calcLaneFromObs(signColumn,signColor),FORCE_OUTSIDE_WALL)
         
         if isChangelane(section%4): #first and last traffic sign of section are of different colors
             waitLidarBehind(106,decreasing=False)
@@ -2133,6 +2228,11 @@ def obstacleChallengeRun(skip_initloop=False):
             setTempo(fastSpeed)
             waitLidarBehind(100, decreasing=False)
             correctWallDist() #Inner wall
+    elif getFirstTurnTarget(section)==TURNTARGET_INNER:
+        turn_careful= lane==LANE_RIGHT*direction and signRow==1
+        turnCorner(target=TURNTARGET_INNER_OBS, detection_careful=False, profile=TURNCORNER_PROFILE_CAREFUL if turn_careful else TURNCORNER_PROFILE_DETECTION) #optimized turncorner
+        waitLidarBehind(110,decreasing=False)
+        switchLane(LANE_RIGHT*direction,forceWallDir=FORCE_INSIDE_WALL,blind_cm=15) #switch to inner
     else:
         optimizedFrom=4
     ##OPTIMIZED
@@ -2325,30 +2425,50 @@ def testHalfCircle(dir=1):
     arc(180*dir,steep=True)
     stop()
 def mockObject(center:tuple[float,float], height:int, startHeight:int=0, back:bool=True, outer:bool=True)->Object:
+    absX=getAbsX(outer=outer)
+    absY=getAbsY(back=back)
+    log.debug(f"mockObject absX: {absX}, absY {absY} absCenter {center} back {back}")
     return Object(
         (center[0]-2.5, center[1]-2.5),
         (center[0]+2.5, center[1]-2.5),
         height=height,
         ground_level=startHeight,
-        relToAbsX=getAbsX(outer=outer),
-        relToAbsY=getAbsY(back=back),
+        relToAbsX=absX,
+        relToAbsY=absY,
         angle=getHeading()
     ).toRelative()
+def findNearestOrMock(bl,tr,mockCol,mockRow, override:bool=True):
+    signObj=findNearestObjectAbs(bl,tr)
+    if signObj.empty:
+        if found_modified_sign:
+            log.debug("findormock: not found, modified already found, retunning")
+            return C_NONE,0,-1
+        signObj=mockObject(((50+10*mockCol),(100+50*mockRow)),5)
+        log.debug(f"is mocked object enmpty? {signObj.empty}, mockobject: {signObj.center}")
+        signColor=detectObjectColor(signObj,small_only=True, override=True)
+        signColumn=mockCol
+    else:
+        signObj=mockObject(((50+10*mockCol),(100+50*mockRow)),10)
+        log.debug(f"mock anyway {signObj.empty}, mockobject: {signObj.center}")
+        signColor=detectObjectColor(signObj,small_only=False)
+        signColumn=mockCol
+        # sx,sy=signObj.toAbsolute().center
+        # signColumn=-1 if sx<50 else 1
+        # signColor=detectObjectColor(signObj,override=override)
+    return signColor,signColumn,mockRow
 def testRun():
     '''Test run used for testing'''
     global pilotHeadingTarget
     global trafficSignMatrix
-    global heading0, cam_found_modified_sign
+    global heading0
     global parkPos, parkSide, section, lane
-    global leftLaneOffset, rightLaneOffset,defaultSpeed,direction,targetLeftWallDist, CAMERA_ANGLE_OFFSET, defaultTurnSpeed, fastSpeed
+    global leftLaneOffset, rightLaneOffset,defaultSpeed,direction,targetLeftWallDist, CAMERA_ANGLE_OFFSET, defaultTurnSpeed, fastSpeed, detected_first_sign, found_modified_sign
     initLoop(open=False)
-    direction=DIRECTION_RIGHT
-    sleep(2)
+    direction=DIRECTION_LEFT
+    detected_first_sign=True
     while True:
-        for i in range(5):
-            log.info(f"color: {detectObjectColor(mockObject((20,100),10,0),small_only=False)}")
-            sleep(1)
-        cam_found_modified_sign=False
+        log.debug(f"Detected: {detectObjectColor(mockObject((0,300),10),small_only=False,override=True)}")
+        sleep(30)
     
 def secondday():
     initLoop(open=False)
@@ -2357,7 +2477,7 @@ def secondday():
     go(defaultSpeed,0)
     turnCorner(DETECTION)
     stop()
-    utas=findNearestObjectAbs((20,80),(80,220))
+    utas=findNearestObjectAbs((10,80),(90,220))
     if utas.center[1]<180:
         log.debug("<180")
         utas_sz=detectObjectColor(utas)
@@ -2389,8 +2509,10 @@ def secondday():
 
 def repeatObsRun():
     global heading0
+    initial=True
     while True:
-        obstacleChallengeRun(skip_initloop=True)
+        obstacleChallengeRun(skip_initloop=not initial)
+        initial=False
         setTempo(0)
         setSteerMode(SMODE_NONE)
         steer(0)

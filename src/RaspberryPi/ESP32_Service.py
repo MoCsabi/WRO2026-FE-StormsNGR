@@ -25,6 +25,7 @@ CMD_SET_SERVO_CENT=23
 CMD_SET_UNREG=25
 CMD_SET_GYRO_P=26
 CMD_SET_GYRO_D=27
+CMD_SET_GYRO_I=40
 CMD_SET_SPCTRL_P=28
 CMD_SET_SPCTRL_D=29
 CMD_SET_HANDBRAKE_P=30
@@ -217,9 +218,10 @@ def steer(percentage):
     sendCommand(CMD_STEER,int(percentage))
 def setUnregulatedPower(power):
     sendCommand(CMD_SET_UNREG,int(power))
-def setGyroPD(p,d):
-    sendCommand(CMD_SET_GYRO_P,int(p))
-    sendCommand(CMD_SET_GYRO_D,int(d))
+def setGyroPID(p,i,d):
+    sendCommand(CMD_SET_GYRO_P,int(p*100))
+    sendCommand(CMD_SET_GYRO_I,int(i*100))
+    sendCommand(CMD_SET_GYRO_D,int(d*100))
 def setSpeedcontrolPID(p:int,i:float,d:int):
     sendCommand(CMD_SET_SPCTRL_P,int(p))
     sendCommand(CMD_SET_SPCTRL_D,int(d))

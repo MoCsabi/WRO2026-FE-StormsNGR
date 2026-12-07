@@ -4,29 +4,36 @@ from time import sleep
 from RPi import GPIO
 BUZZ_PIN=5 #5
 BUZZ_HZ=1000
+BEEP_FLAG=True
+def output_high():
+    if BEEP_FLAG:
+        GPIO.output(BUZZ_PIN,GPIO.HIGH)
+def output_low():
+    GPIO.output(BUZZ_PIN,GPIO.LOW)
 GPIO.setup(BUZZ_PIN,GPIO.OUT)
-GPIO.output(BUZZ_PIN,GPIO.LOW)
+output_low()
+
 pwm = GPIO.PWM(BUZZ_PIN, BUZZ_HZ)
 def beep_short():
-    GPIO.output(BUZZ_PIN,GPIO.HIGH)
+    output_high()
     sleep(0.2)
-    GPIO.output(BUZZ_PIN,GPIO.LOW)
+    output_low()
 def beep():
-    GPIO.output(BUZZ_PIN,GPIO.HIGH)
+    output_high()
     sleep(0.5)
-    GPIO.output(BUZZ_PIN,GPIO.LOW)
+    output_low()
 def beep_twice():
-    GPIO.output(BUZZ_PIN,GPIO.HIGH)
+    output_high()
     sleep(0.4)
-    GPIO.output(BUZZ_PIN,GPIO.LOW)
+    output_low()
     sleep(0.3)
-    GPIO.output(BUZZ_PIN,GPIO.HIGH)
+    output_high()
     sleep(0.4)
-    GPIO.output(BUZZ_PIN,GPIO.LOW)
+    output_low()
 def beep_long():
-    GPIO.output(BUZZ_PIN,GPIO.HIGH)
+    output_high()
     sleep(0.85)
-    GPIO.output(BUZZ_PIN,GPIO.LOW)
+    output_low()
 def beep_parallel():
     b_t=threading.Thread(target=beep)
     b_t.start()
